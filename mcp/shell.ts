@@ -1,6 +1,7 @@
 // changes to shell security (filterEnv, spawnShell) should be reflected in wiki/security.md and docs/content/docs/security.mdx
 import { type ChildProcess, type StdioOptions, spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import os from "node:os";
 import { once } from "node:events";
 import { closeSync, existsSync, openSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -230,8 +231,10 @@ export async function runSandboxed(params: {
   // code the `error` event's spawn-failure path resolves with. without this
   // branch a signal kill collapsed to the -1 spawn-failure sentinel and
   // lifecycle hooks told the agent the hook "failed to spawn" and to "retry
-  // the operation" — the exact wrong advice for an OOM kill. mirrors the
-  // non-sandboxed path in utils/subprocess.ts.
+  // the operation" — the exact wrong advice for an OOM kill. the diagnostic
+  // format mirrors the non-sandboxed path in utils/subprocess.ts; the exit
+  // code follows shell convention (128+n, like bash's $? for a signal-killed
+  // child) so the agent can't confuse it with a script that exited 1.
   const killedBySignal = !timedOut && exit.code === null && exit.signal ? exit.signal : null;
   if (killedBySignal) {
     const killMsg = `[spawn] ${params.command}: killed by signal ${killedBySignal}`;
@@ -240,7 +243,7 @@ export async function runSandboxed(params: {
 
   return {
     output: output.trim(),
-    exitCode: exit.code ?? (timedOut ? 124 : killedBySignal ? 1 : -1),
+    exitCode: exit.code ?? (timedOut ? 124 : killedBySignal ? 128 + (os.constants.signals[killedBySignal] ?? 0) : -1),
     timedOut,
   };
 }
