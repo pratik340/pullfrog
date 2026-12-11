@@ -189,20 +189,22 @@ export async function runSandboxed(params: {
     }
   }, params.timeout);
 
-  const exitCode = await new Promise<number | null>((resolve) => {
-    const done = (code: number | null) => {
-      exited = true;
-      clearTimeout(timeoutId);
-      resolve(code);
-    };
-    proc.on("exit", done);
-    // surface the spawn failure itself — without it an absent binary (ENOENT on
-    // a self-hosted runner without `gh`) is indistinguishable from a timeout.
-    proc.on("error", (err: Error) => {
-      spawnError = err.message;
-      done(null);
-    });
-  });
+  const exit = await new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+    (resolve) => {
+      const done = (code: number | null, signal: NodeJS.Signals | null) => {
+        exited = true;
+        clearTimeout(timeoutId);
+        resolve({ code, signal });
+      };
+      proc.on("exit", done);
+      // surface the spawn failure itself — without it an absent binary (ENOENT on
+      // a self-hosted runner without `gh`) is indistinguishable from a timeout.
+      proc.on("error", (err: Error) => {
+        spawnError = err.message;
+        done(null, null);
+      });
+    }
+  );
 
   // `exit` fires when the direct `bash -c` child dies, but the stdout/stderr
   // pipes stay open as long as any self-daemonized descendant still holds the
@@ -223,9 +225,22 @@ export async function runSandboxed(params: {
       ? `${output}\n[timed out after ${params.timeout}ms]`
       : `[timed out after ${params.timeout}ms]`;
 
+  // when the command is killed by a signal (OOM, segfault, external SIGTERM),
+  // node delivers the `exit` event with (code=null, signal=<name>) — the same
+  // code the `error` event's spawn-failure path resolves with. without this
+  // branch a signal kill collapsed to the -1 spawn-failure sentinel and
+  // lifecycle hooks told the agent the hook "failed to spawn" and to "retry
+  // the operation" — the exact wrong advice for an OOM kill. mirrors the
+  // non-sandboxed path in utils/subprocess.ts.
+  const killedBySignal = !timedOut && exit.code === null && exit.signal ? exit.signal : null;
+  if (killedBySignal) {
+    const killMsg = `[spawn] ${params.command}: killed by signal ${killedBySignal}`;
+    output = output ? `${output}\n${killMsg}` : killMsg;
+  }
+
   return {
     output: output.trim(),
-    exitCode: exitCode ?? (timedOut ? 124 : -1),
+    exitCode: exit.code ?? (timedOut ? 124 : killedBySignal ? 1 : -1),
     timedOut,
   };
 }
